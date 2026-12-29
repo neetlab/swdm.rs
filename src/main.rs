@@ -1,35 +1,61 @@
-// Average Emissions per Page View (gCO2e) = ([(OPDC × (1 - Green Hosting Factor) + EMDC) + (OPN + EMN)
-// + (OPUD + EMUD)] × New Visitor Ratio) + ([(OPDC × (1 - Green Hosting Factor) + EMDC) + (OPN
-// + EMN) + (OPUD + EMUD)] × Return Visitor Ratio × (1 - Data Cache Ratio))
+mod swdm;
 
-fn get_average_emissions_per_page_view() -> i32 {
-    let operational_emissions_data_centers = 0;
-    let operational_emissions_networks = 0;
-    let operational_emissions_user_devices = 0;
+use std::{env, time::Duration};
 
-    let embodied_emissions_data_centers = 0;
-    let embodied_emissions_networks = 0;
-    let embodied_emissions_user_devices = 0;
+use anyhow::Result;
+use futures_util::{StreamExt, stream::abortable};
+use serde_json::Value;
+use thirtyfour::bidi::events::ResponseCompleted;
+use thirtyfour::prelude::*;
+use tokio::{task, time};
 
-    let green_hosting_factor = 0;
-    let new_visitor_ratio = 1;
-    let return_visitor_ratio = 1;
-    let data_cache_ratio = 1;
+use crate::swdm::get_average_emissions_per_page_view;
 
-    //
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    let url = &args[1];
 
-    let dc = operational_emissions_data_centers * (1 - green_hosting_factor)
-        + embodied_emissions_data_centers;
-    let n = operational_emissions_networks + embodied_emissions_networks;
-    let ud = operational_emissions_user_devices + embodied_emissions_user_devices;
-    let dc_n_ud = (dc + n + ud) * new_visitor_ratio;
+    let mut caps = DesiredCapabilities::firefox();
+    caps.enable_bidi()?;
 
-    let new_visitor = dc_n_ud * new_visitor_ratio;
-    let return_visitor = dc_n_ud * return_visitor_ratio * (1 - data_cache_ratio);
+    let driver = WebDriver::managed(caps).await?;
+    let bidi = driver.bidi().await?;
 
-    return new_visitor + return_visitor;
-}
+    let events = bidi.subscribe::<ResponseCompleted>().await?;
+    let (mut events, abort_handle) = abortable(events);
+    let mut total_bytes = 0;
 
-fn main() {
-    println!("Result: {}", get_average_emissions_per_page_view());
+    driver.goto(url).await?;
+
+    task::spawn(async move {
+        time::sleep(Duration::from_secs(3)).await;
+        abort_handle.abort();
+    });
+
+    while let Some(entry) = events.next().await {
+        if entry.response.url.starts_with("data:") {
+            continue;
+        }
+
+        let body_size_serde = entry.response.extra.get("bodySize").unwrap_or_default();
+        let body_size: i64 = match body_size_serde {
+            Value::Number(num) => num.as_i64().unwrap_or_default(),
+            _ => 0,
+        };
+
+        println!("loaded: {} / {} bytes", entry.response.url, body_size,);
+
+        total_bytes += body_size;
+    }
+
+    println!("{}", "-".repeat(80));
+    println!("Total transferred data: {} bytes", total_bytes);
+    println!(
+        "Average CO2: {:.4} gCO2/view",
+        get_average_emissions_per_page_view(total_bytes)
+    );
+    println!("{}", "-".repeat(80));
+
+    Ok(())
 }
